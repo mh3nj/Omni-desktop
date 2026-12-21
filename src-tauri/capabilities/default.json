@@ -1,0 +1,12 @@
+{
+  "$schema": "https://raw.githubusercontent.com/tauri-apps/tauri/v2/tooling/cli/schema.json",
+  "identifier": "default",
+  "description": "Default capabilities for Omni desktop app",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "autostart:default",
+    "global-shortcut:default",
+    "fs:default"
+  ]
+}
