@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
-    tray::{TrayIconBuilder, TrayIconEvent},
+    tray::{TrayIconBuilder, TrayIconEvent, MouseButton},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
 use tauri_plugin_autostart::ManagerExt;
@@ -348,12 +348,19 @@ pub fn run() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click { .. } = event {
-                        let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
+                    match event {
+                        TrayIconEvent::Click { button: MouseButton::Left, .. } => {
+                            // Left-click on tray icon shows the window
+                            let app = tray.app_handle();
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
                         }
+                        TrayIconEvent::Click { button: MouseButton::Right, .. } => {
+                            // Right-click shows the tray context menu; do not open window here
+                        }
+                        _ => {}
                     }
                 })
                 .build(app)?;
