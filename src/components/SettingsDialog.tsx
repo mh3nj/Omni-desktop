@@ -28,6 +28,11 @@ import {
   exportToClinicalPDF,
 } from '../utils/universalExporter';
 import { SyncVaultCenter } from './SyncVaultCenter';
+import {
+  saveDesktopSettings,
+  getDesktopSettings,
+  DesktopSettings,
+} from '../utils/desktopStorage';
 
 interface SettingsDialogProps {
   onClose: () => void;
@@ -62,6 +67,7 @@ export default function SettingsDialog({
   const [aiSettings, setAISettings] = useState<AISettings>(() => loadAISettings());
   const [aiShowKey, setAiShowKey] = useState(false);
   const [aiTestStatus, setAiTestStatus] = useState<Record<string, string>>({});
+  const [desktopSettings, setDesktopSettings] = useState<DesktopSettings>(getDesktopSettings());
 
   useEffect(() => {
     const savedName = localStorage.getItem('omni_user_name');
@@ -104,6 +110,9 @@ export default function SettingsDialog({
     };
     saveSettings(newSettings);
     saveAISettings(aiSettings);
+    
+    // Save desktop behavior settings (close-to-tray, startup mode)
+    saveDesktopSettings(desktopSettings);
     
     // Apply theme
     onThemeChange(localTheme);
@@ -202,6 +211,18 @@ export default function SettingsDialog({
     }
   };
 
+  const handleCloseToTrayToggle = (checked: boolean) => {
+    const updated = { ...desktopSettings, closeToTray: checked };
+    setDesktopSettings(updated);
+    saveDesktopSettings(updated);
+  };
+
+  const handleStartupModeChange = (mode: 'disabled' | 'startup' | 'tray') => {
+    const updated = { ...desktopSettings, startupMode: mode };
+    setDesktopSettings(updated);
+    saveDesktopSettings(updated);
+  };
+
   const toggleTracker = (trackerId: string) => {
     if (selectedTrackers.includes(trackerId)) {
       setSelectedTrackers(selectedTrackers.filter((t) => t !== trackerId));
@@ -291,6 +312,76 @@ export default function SettingsDialog({
             <option value='ko'>{t('languages.ko', { defaultValue: '한국어' })}</option>
             <option value='ja'>{t('languages.ja', { defaultValue: '日本語' })}</option>
           </select>
+        </div>
+
+        {/* Desktop App Behavior — Close to Tray & Startup Mode */}
+        <div className='mb-6 border-t border-gray-200 dark:border-gray-800 pt-4'>
+          <h3 className='font-medium text-gray-800 dark:text-gray-200 mb-3'>
+            <i className='fas fa-desktop mr-2 text-primary-500'></i>
+            {t('theme_studio.desktop_settings')}
+          </h3>
+
+          {/* Close to tray option */}
+          <div className='mb-4'>
+            <label className='flex items-center gap-3 p-3 rounded-xl border border-gray-300 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer transition-colors'>
+              <input
+                type='checkbox'
+                checked={desktopSettings.closeToTray}
+                onChange={(e) => handleCloseToTrayToggle(e.target.checked)}
+                className='w-4 h-4 rounded text-primary-500 focus:ring-2 focus:ring-primary-500 cursor-pointer'
+              />
+              <div>
+                <span className='text-sm font-semibold text-gray-800 dark:text-gray-200'>
+                  {t('theme_studio.close_to_tray')}
+                </span>
+                <p className='text-xs text-gray-500 dark:text-gray-400 mt-0.5'>
+                  {t('theme_studio.close_to_tray_desc')}
+                </p>
+              </div>
+            </label>
+          </div>
+
+          {/* Startup Options (Mutually Exclusive) */}
+          <div>
+            <span className='block text-xs font-bold uppercase tracking-wider text-gray-400 dark:text-gray-500 mb-2'>
+              {t('theme_studio.startup_mode')}
+            </span>
+            <div className='grid grid-cols-3 gap-2'>
+              <button
+                type='button'
+                onClick={() => handleStartupModeChange('disabled')}
+                className={`py-2 px-2.5 rounded-lg border text-xs font-semibold transition-all ${
+                  desktopSettings.startupMode === 'disabled'
+                    ? 'border-primary-500 bg-primary-500/15 text-primary-500'
+                    : 'border-gray-300 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-300'
+                }`}
+              >
+                {t('theme_studio.startup_off')}
+              </button>
+              <button
+                type='button'
+                onClick={() => handleStartupModeChange('startup')}
+                className={`py-2 px-2.5 rounded-lg border text-xs font-semibold transition-all ${
+                  desktopSettings.startupMode === 'startup'
+                    ? 'border-primary-500 bg-primary-500/15 text-primary-500'
+                    : 'border-gray-300 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-300'
+                }`}
+              >
+                {t('theme_studio.startup_run')}
+              </button>
+              <button
+                type='button'
+                onClick={() => handleStartupModeChange('tray')}
+                className={`py-2 px-2.5 rounded-lg border text-xs font-semibold transition-all ${
+                  desktopSettings.startupMode === 'tray'
+                    ? 'border-primary-500 bg-primary-500/15 text-primary-500'
+                    : 'border-gray-300 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-300'
+                }`}
+              >
+                {t('theme_studio.startup_tray')}
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* Theme Studio */}

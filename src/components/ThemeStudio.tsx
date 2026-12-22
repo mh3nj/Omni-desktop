@@ -12,9 +12,6 @@ import {
   deleteCustomTheme,
 } from '../theme/themeEngine';
 import {
-  saveDesktopSettings,
-  getDesktopSettings,
-  DesktopSettings,
   isTauriEnvironment,
 } from '../utils/desktopStorage';
 
@@ -32,9 +29,7 @@ export const ThemeStudio: React.FC<ThemeStudioProps> = ({ isOpen, onClose }) => 
   const [editingTheme, setEditingTheme] = useState<ThemeDefinition>(getActiveTheme());
   const [filterType, setFilterType] = useState<'all' | 'dark' | 'light'>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [desktopSettings, setDesktopSettings] = useState<DesktopSettings>(getDesktopSettings());
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-
   useEffect(() => {
     if (isOpen) {
       const all = getAllThemes();
@@ -42,7 +37,6 @@ export const ThemeStudio: React.FC<ThemeStudioProps> = ({ isOpen, onClose }) => 
       const current = getActiveTheme();
       setActiveTheme(current);
       setEditingTheme(current);
-      setDesktopSettings(getDesktopSettings());
     }
   }, [isOpen]);
 
@@ -157,25 +151,6 @@ export const ThemeStudio: React.FC<ThemeStudioProps> = ({ isOpen, onClose }) => 
     e.target.value = '';
   };
 
-  const handleCloseToTrayToggle = (checked: boolean) => {
-    const updated = { ...desktopSettings, closeToTray: checked };
-    setDesktopSettings(updated);
-    saveDesktopSettings(updated);
-  };
-
-  const handleStartupModeChange = (mode: 'disabled' | 'startup' | 'tray') => {
-    const updated = { ...desktopSettings, startupMode: mode };
-    setDesktopSettings(updated);
-    saveDesktopSettings(updated);
-    showToast(
-      mode === 'disabled'
-        ? t('theme_studio.startup_off')
-        : mode === 'startup'
-        ? t('theme_studio.startup_run')
-        : t('theme_studio.startup_tray')
-    );
-  };
-
   const filteredThemes = themes.filter((thm) => {
     if (filterType !== 'all' && thm.type !== filterType) return false;
     if (searchQuery.trim() && !thm.name.toLowerCase().includes(searchQuery.toLowerCase())) return false;
@@ -231,74 +206,6 @@ export const ThemeStudio: React.FC<ThemeStudioProps> = ({ isOpen, onClose }) => 
                 <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse"></span>
                 {t('theme_studio.real_offline')}
               </span>
-            </div>
-          </div>
-
-          {/* Desktop App Behavior (Close to Tray & Mutually Exclusive Startup) */}
-          <div className="p-5 rounded-xl border border-[var(--border-light)] bg-[var(--surface)] space-y-4">
-            <div className="flex items-center gap-2">
-              <i className="fa-solid fa-sliders text-[var(--accent)]"></i>
-              <h3 className="font-bold text-sm uppercase tracking-wide">{t('theme_studio.desktop_settings')}</h3>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-1">
-              {/* Close to tray option */}
-              <label className="flex items-start gap-3 p-3.5 rounded-xl border border-[var(--border-light)] hover:bg-[var(--surface-hover)] cursor-pointer transition-colors">
-                <input
-                  type="checkbox"
-                  checked={desktopSettings.closeToTray}
-                  onChange={(e) => handleCloseToTrayToggle(e.target.checked)}
-                  className="mt-0.5 w-4 h-4 rounded text-[var(--accent)] focus:ring-[var(--accent)] cursor-pointer"
-                />
-                <div>
-                  <span className="text-sm font-semibold">{t('theme_studio.close_to_tray')}</span>
-                  <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                    {t('theme_studio.close_to_tray_desc')}
-                  </p>
-                </div>
-              </label>
-
-              {/* Startup Options (Mutually Exclusive) */}
-              <div className="p-3.5 rounded-xl border border-[var(--border-light)] space-y-2.5">
-                <span className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                  {t('theme_studio.startup_mode')}
-                </span>
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleStartupModeChange('disabled')}
-                    className={`py-2 px-2.5 rounded-lg border text-xs font-semibold transition-all ${
-                      desktopSettings.startupMode === 'disabled'
-                        ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)]'
-                        : 'border-[var(--border-light)] hover:bg-[var(--surface-hover)] text-[var(--text-muted)]'
-                    }`}
-                  >
-                    {t('theme_studio.startup_off')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleStartupModeChange('startup')}
-                    className={`py-2 px-2.5 rounded-lg border text-xs font-semibold transition-all ${
-                      desktopSettings.startupMode === 'startup'
-                        ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)]'
-                        : 'border-[var(--border-light)] hover:bg-[var(--surface-hover)] text-[var(--text-muted)]'
-                    }`}
-                  >
-                    {t('theme_studio.startup_run')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleStartupModeChange('tray')}
-                    className={`py-2 px-2.5 rounded-lg border text-xs font-semibold transition-all ${
-                      desktopSettings.startupMode === 'tray'
-                        ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)]'
-                        : 'border-[var(--border-light)] hover:bg-[var(--surface-hover)] text-[var(--text-muted)]'
-                    }`}
-                  >
-                    {t('theme_studio.startup_tray')}
-                  </button>
-                </div>
-              </div>
             </div>
           </div>
 
