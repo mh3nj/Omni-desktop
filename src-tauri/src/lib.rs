@@ -14,22 +14,15 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppConfig {
     pub close_to_tray: bool,
-    pub startup_mode: StartupMode,
+    pub startup_mode: String,
     pub active_theme: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub enum StartupMode {
-    Disabled,
-    RunAtStartup,
-    RunAtStartupInTray,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             close_to_tray: true,
-            startup_mode: StartupMode::Disabled,
+            startup_mode: "Disabled".into(),
             active_theme: "firouzeh-dark".into(),
         }
     }
@@ -83,14 +76,17 @@ fn is_safe_backup_filename(name: &str) -> bool {
         && name.ends_with(".json")
 }
 
-fn apply_autostart_mode(app: &AppHandle, mode: &StartupMode) {
+fn apply_autostart_mode(app: &AppHandle, mode: &str) {
     let autostart_manager = app.autolaunch();
     match mode {
-        StartupMode::Disabled => {
+        "Disabled" => {
             let _ = autostart_manager.disable();
         }
-        StartupMode::RunAtStartup | StartupMode::RunAtStartupInTray => {
+        "RunAtStartup" | "RunAtStartupInTray" => {
             let _ = autostart_manager.enable();
+        }
+        _ => {
+            let _ = autostart_manager.disable();
         }
     }
 }
@@ -229,11 +225,11 @@ fn restore_backup(file_name: String) -> Result<String, String> {
 fn set_startup_preference(
     app: AppHandle,
     state: State<'_, ConfigState>,
-    mode: StartupMode,
+    mode: String,
 ) -> Result<(), String> {
     apply_autostart_mode(&app, &mode);
     if let Ok(mut guard) = state.0.lock() {
-        guard.startup_mode = mode;
+        guard.startup_mode = mode.clone();
         let serialized = serde_json::to_string_pretty(&*guard).map_err(|e| e.to_string())?;
         atomic_write(&config_path(), &serialized)?;
     }
@@ -370,7 +366,7 @@ pub fn run() {
             let launched_via_autostart =
                 args.iter().any(|arg| arg == "--autostart" || arg == "--minimized");
             let current_cfg = load_config_from_disk();
-            if launched_via_autostart && current_cfg.startup_mode == StartupMode::RunAtStartupInTray
+            if launched_via_autostart && current_cfg.startup_mode == "RunAtStartupInTray"
             {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
