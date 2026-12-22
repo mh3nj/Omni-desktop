@@ -29,6 +29,15 @@ import {
 } from '../utils/universalExporter';
 import { SyncVaultCenter } from './SyncVaultCenter';
 import {
+  startLocalSyncHost,
+  stopLocalSyncHost,
+  getLocalSyncPeers,
+  localSyncExchange,
+  localSyncResolve,
+  syncWithRemoteHost,
+  SyncConflict,
+} from '../utils/localSync';
+import {
   saveDesktopSettings,
   getDesktopSettings,
   DesktopSettings,
@@ -67,6 +76,12 @@ export default function SettingsDialog({
   const [aiSettings, setAISettings] = useState<AISettings>(() => loadAISettings());
   const [aiShowKey, setAiShowKey] = useState(false);
   const [aiTestStatus, setAiTestStatus] = useState<Record<string, string>>({});
+  const [localSyncHosting, setLocalSyncHosting] = useState(false);
+  const [localSyncDiscovering, setLocalSyncDiscovering] = useState(false);
+  const [localSyncPeers, setLocalSyncPeers] = useState<string[]>([]);
+  const [localSyncConnectedHost, setLocalSyncConnectedHost] = useState<string | null>(null);
+  const [localSyncSyncing, setLocalSyncSyncing] = useState(false);
+  const [localSyncConflicts, setLocalSyncConflicts] = useState<SyncConflict[]>([]);
   const [desktopSettings, setDesktopSettings] = useState<DesktopSettings>(getDesktopSettings());
 
   useEffect(() => {
@@ -210,6 +225,82 @@ export default function SettingsDialog({
       setTimeout(() => setNameSavedMessage(''), 3000);
     }
   };
+
+  const handleToggleLocalSyncHost = async () => {
+    if (localSyncHosting) {
+      await stopLocalSyncHost();
+      setLocalSyncHosting(false);
+      setLocalSyncDiscovering(false);
+      setLocalSyncPeers([]);
+      setLocalSyncConnectedHost(null);
+    } else {
+      const ok = await startLocalSyncHost();
+      if (ok) {
+        setLocalSyncHosting(true);
+        setLocalSyncDiscovering(true);
+        const peers = await getLocalSyncPeers();
+        setLocalSyncPeers(peers);
+        // Poll peers every 5 seconds while discovering
+        const timer = setInterval(async () => {
+          if (!localSyncDiscovering) { clearInterval(timer); return; }
+          const p = await getLocalSyncPeers();
+          setLocalSyncPeers(p);
+        }, 5000);
+        setTimeout(() => { setLocalSyncDiscovering(false); clearInterval(timer); }, 30000);
+      }
+    }
+  };
+
+  const handleConnectToPeer = async (ip: string) => {
+    setLocalSyncConnectedHost(ip);
+    setLocalSyncDiscovering(false);
+  };
+
+  const handleLocalSyncNow = async () => {
+    if (!localSyncConnectedHost) return;
+    setLocalSyncSyncing(true);
+    try {
+      // Export local settings as payload
+      const payload = {
+        ...settings,
+        language: localLanguage,
+        theme: localTheme,
+      };
+      const result = await syncWithRemoteHost(localSyncConnectedHost, payload);
+      setLocalSyncConflicts(result.conflicts || []);
+      if ((result.conflicts || []).length === 0) {
+        // Apply merged result locally
+        const newSettings = { ...settings, ...result.merged };
+        saveSettings(newSettings);
+      }
+    } catch (e) {
+      console.error('Local sync error:', e);
+    } finally {
+      setLocalSyncSyncing(false);
+    }
+  };
+
+  const handleResolveConflict = async (key: string, choice: 'local' | 'remote' | 'merge') => {
+    // Desktop applies resolution locally — no Rust command needed
+    const remaining = localSyncConflicts.filter((c) => c.key !== key);
+    setLocalSyncConflicts(remaining);
+    if (choice === 'remote' || choice === 'merge') {
+      // Re-sync to get updated merged data
+      setLocalSyncSyncing(true);
+      try {
+        const payload = { ...settings, language: localLanguage, theme: localTheme };
+        const result = await syncWithRemoteHost(localSyncConnectedHost!, payload);
+        setLocalSyncConflicts(result.conflicts || []);
+        if ((result.conflicts || []).length === 0) {
+          const newSettings = { ...settings, ...result.merged };
+          saveSettings(newSettings);
+        }
+      } finally {
+        setLocalSyncSyncing(false);
+      }
+    }
+  };
+
 
   const handleCloseToTrayToggle = (checked: boolean) => {
     const updated = { ...desktopSettings, closeToTray: checked };
@@ -382,6 +473,135 @@ export default function SettingsDialog({
               </button>
             </div>
           </div>
+        </div>
+
+        {/* Local Network Sync */}
+        <div className='mb-6 border-t border-gray-200 dark:border-gray-800 pt-4'>
+          <h3 className='font-medium text-gray-800 dark:text-gray-200 mb-3'>
+            <i className='fas fa-wifi mr-2 text-primary-500'></i>
+            {t('sync.title')}
+          </h3>
+
+          <div className='mb-4'>
+            <label className='flex items-center gap-3 p-3 rounded-xl border border-gray-300 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer transition-colors'>
+              <input
+                type='checkbox'
+                checked={localSyncHosting}
+                onChange={() => handleToggleLocalSyncHost()}
+                className='w-4 h-4 rounded text-primary-500 focus:ring-2 focus:ring-primary-500 cursor-pointer'
+              />
+              <div>
+                <span className='text-sm font-semibold text-gray-800 dark:text-gray-200'>
+                  {t('sync.host')}
+                </span>
+                <p className='text-xs text-gray-500 dark:text-gray-400 mt-0.5'>
+                  {t('sync.host_desc')}
+                </p>
+              </div>
+            </label>
+          </div>
+
+          {localSyncHosting && (
+            <div>
+              <p className='text-xs text-gray-500 dark:text-gray-400 mb-2'>
+                {t('sync.hosting_at', { ip: 'localhost:' + 40410 })}
+              </p>
+            </div>
+          )}
+
+          {!localSyncHosting && localSyncDiscovering && (
+            <div className='mb-3'>
+              <p className='text-xs text-gray-500 dark:text-gray-400 mb-1'>
+                {t('sync.scanning')}
+              </p>
+            </div>
+          )}
+
+          {localSyncPeers.length > 0 && (
+            <div className='mb-3'>
+              <span className='block text-xs font-bold uppercase tracking-wider text-gray-400 dark:text-gray-500 mb-2'>
+                {t('sync.nearby_devices')}
+              </span>
+              <div className='grid grid-cols-3 gap-2'>
+                {localSyncPeers.map((ip) => (
+                  <button
+                    key={ip}
+                    type='button'
+                    onClick={() => handleConnectToPeer(ip)}
+                    className={`py-2 px-2.5 rounded-lg border text-xs font-semibold transition-all ${
+                      localSyncConnectedHost === ip
+                        ? 'border-primary-500 bg-primary-500/15 text-primary-500'
+                        : 'border-gray-300 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-300'
+                    }`}
+                  >
+                    {ip}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {localSyncConnectedHost && (
+            <div className='mb-3'>
+              <p className='text-xs text-gray-500 dark:text-gray-400 mb-1'>
+                {t('sync.connected_to', { ip: localSyncConnectedHost })}
+              </p>
+              <button
+                type='button'
+                onClick={handleLocalSyncNow}
+                disabled={localSyncSyncing}
+                className='w-full py-2 bg-primary-500 text-white rounded-lg hover:bg-primary-600 disabled:opacity-50 transition flex items-center justify-center gap-2 text-sm font-semibold'
+              >
+                <i className={`fas ${localSyncSyncing ? 'fa-spinner fa-spin' : 'fa-sync'}`}></i>
+                {localSyncSyncing ? t('sync.syncing') : t('sync.sync_now')}
+              </button>
+            </div>
+          )}
+
+          {localSyncConflicts.length > 0 && (
+            <div className='mt-3'>
+              <p className='text-xs font-bold text-orange-700 dark:text-orange-400 mb-2'>
+                {t('sync.conflicts_found', { count: localSyncConflicts.length.toString() })}
+              </p>
+              {localSyncConflicts.map((c) => (
+                <div key={c.key} className='mb-2 p-2 bg-orange-50 dark:bg-orange-900/20 rounded-lg border border-orange-200 dark:border-orange-800'>
+                  <div className='flex justify-between items-start mb-1'>
+                    <span className='text-xs font-semibold text-gray-800 dark:text-gray-200'>{c.key}</span>
+                  </div>
+                  <div className='grid grid-cols-2 gap-2 mb-2'>
+                    <div>
+                      <span className='text-[10px] text-gray-500 dark:text-gray-400 block'>{t('sync.your_version')}</span>
+                      <span className='text-xs text-gray-700 dark:text-gray-300'>{JSON.stringify(c.local_value).slice(0, 60)}</span>
+                    </div>
+                    <div>
+                      <span className='text-[10px] text-gray-500 dark:text-gray-400 block'>{t('sync.their_version')}</span>
+                      <span className='text-xs text-gray-700 dark:text-gray-300'>{JSON.stringify(c.remote_value).slice(0, 60)}</span>
+                    </div>
+                  </div>
+                  <div className='flex gap-1'>
+                    <button
+                      onClick={() => handleResolveConflict(c.key, 'local')}
+                      className='flex-1 py-1 text-xs bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded hover:bg-blue-500/20 transition border border-blue-200 dark:border-blue-800'
+                    >
+                      {t('sync.keep_yours')}
+                    </button>
+                    <button
+                      onClick={() => handleResolveConflict(c.key, 'remote')}
+                      className='flex-1 py-1 text-xs bg-green-500/10 text-green-600 dark:text-green-400 rounded hover:bg-green-500/20 transition border border-green-200 dark:border-green-800'
+                    >
+                      {t('sync.keep_theirs')}
+                    </button>
+                    <button
+                      onClick={() => handleResolveConflict(c.key, 'merge')}
+                      className='flex-1 py-1 text-xs bg-orange-500/10 text-orange-600 dark:text-orange-400 rounded hover:bg-orange-500/20 transition border border-orange-200 dark:border-orange-800'
+                    >
+                      {t('sync.merge_both')}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Theme Studio */}

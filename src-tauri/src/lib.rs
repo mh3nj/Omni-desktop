@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
@@ -288,11 +291,124 @@ fn set_tray_icon_rgba(
     Ok(())
 }
 
+/// Discovery port for local sync.
+const DISCOVERY_PORT: u16 = 40411;
+const DISCOVER_MSG: &str = "OMNI_SYNC_DISCOVER";
+const HERE_MSG: &str = "OMNI_SYNC_HERE";
+
+/// Local-network sync discovery state (UDP only).
+struct LocalSyncHost {
+    udp: Mutex<Option<UdpSocket>>,
+    peers: Mutex<HashMap<String, chrono::DateTime<chrono::Local>>>,
+    is_hosting: Mutex<bool>,
+}
+
+struct LocalSyncState(Arc<LocalSyncHost>);
+
+impl LocalSyncHost {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            udp: Mutex::new(None),
+            peers: Mutex::new(HashMap::new()),
+            is_hosting: Mutex::new(false),
+        })
+    }
+}
+
+#[tauri::command]
+fn local_sync_start_host(state: State<'_, LocalSyncState>) -> Result<bool, String> {
+    let mut hosting = state.0.is_hosting.lock().map_err(|e| e.to_string())?;
+    if *hosting {
+        return Ok(true);
+    }
+    *hosting = true;
+
+    let my_ip = local_ip().unwrap_or_else(|_| "0.0.0.0".to_string());
+
+    // UDP discovery socket
+    let udp_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), DISCOVERY_PORT);
+    let udp = UdpSocket::bind(udp_addr).map_err(|e| format!("UDP bind failed: {}", e))?;
+    udp.set_broadcast(true).map_err(|e| e.to_string())?;
+    *state.0.udp.lock().map_err(|e| e.to_string())? = Some(udp);
+
+    let state_clone = state.0.clone();
+    let my_ip_clone = my_ip.clone();
+
+    // UDP discovery listen thread
+    thread::spawn(move || {
+        let sock = state_clone.udp.lock().unwrap();
+        let socket = sock.as_ref().unwrap();
+        let mut buf = [0u8; 1024];
+        while *state_clone.is_hosting.lock().unwrap() {
+            match socket.recv_from(&mut buf) {
+                Ok((size, addr)) => {
+                    let msg = String::from_utf8_lossy(&buf[..size]).trim().to_string();
+                    if msg == DISCOVER_MSG {
+                        let response = format!("{}:{}", HERE_MSG, my_ip_clone);
+                        let _ = socket.send_to(response.as_bytes(), addr);
+                    } else if msg.starts_with(HERE_MSG) {
+                        let parts: Vec<&str> = msg.splitn(2, ':').collect();
+                        if parts.len() >= 2 {
+                            let peer_ip = parts[1].to_string();
+                            if peer_ip != my_ip_clone {
+                                state_clone.peers.lock().unwrap().insert(
+                                    peer_ip.clone(),
+                                    chrono::Local::now(),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Periodic discovery broadcast
+    let state_bcast = state.0.clone();
+    let my_ip_bcast = my_ip.clone();
+    thread::spawn(move || {
+        while *state_bcast.is_hosting.lock().unwrap() {
+            if let Some(socket) = state_bcast.udp.lock().unwrap().as_ref() {
+                let _ = socket.send_to(
+                    DISCOVER_MSG.as_bytes(),
+                    "255.255.255.255:40411".parse::<SocketAddr>().unwrap(),
+                );
+            }
+            thread::sleep(std::time::Duration::from_secs(5));
+        }
+        drop(my_ip_bcast);
+    });
+
+    Ok(true)
+}
+
+#[tauri::command]
+fn local_sync_stop_host(state: State<'_, LocalSyncState>) -> Result<(), String> {
+    *state.0.is_hosting.lock().map_err(|e| e.to_string())? = false;
+    *state.0.udp.lock().map_err(|e| e.to_string())? = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn local_sync_get_peers(state: State<'_, LocalSyncState>) -> Result<Vec<String>, String> {
+    let peers = state.0.peers.lock().map_err(|e| e.to_string())?;
+    Ok(peers.keys().cloned().collect())
+}
+
+fn local_ip() -> Result<String, std::io::Error> {
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    sock.connect("8.8.8.8:80")?;
+    let local = sock.local_addr()?;
+    Ok(local.ip().to_string())
+}
+
 pub fn run() {
     let initial_config = load_config_from_disk();
 
     tauri::Builder::default()
         .manage(ConfigState(Mutex::new(initial_config.clone())))
+        .manage(LocalSyncState(LocalSyncHost::new()))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
@@ -398,7 +514,10 @@ pub fn run() {
             restore_backup,
             set_startup_preference,
             get_storage_stats,
-            set_tray_icon_rgba
+            set_tray_icon_rgba,
+            local_sync_start_host,
+            local_sync_stop_host,
+            local_sync_get_peers
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
