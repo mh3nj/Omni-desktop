@@ -301,6 +301,7 @@ struct LocalSyncHost {
     udp: Mutex<Option<UdpSocket>>,
     peers: Mutex<HashMap<String, chrono::DateTime<chrono::Local>>>,
     is_hosting: Mutex<bool>,
+    my_ip: Mutex<Option<String>>,
 }
 
 struct LocalSyncState(Arc<LocalSyncHost>);
@@ -311,6 +312,7 @@ impl LocalSyncHost {
             udp: Mutex::new(None),
             peers: Mutex::new(HashMap::new()),
             is_hosting: Mutex::new(false),
+            my_ip: Mutex::new(None),
         })
     }
 }
@@ -324,6 +326,9 @@ fn local_sync_start_host(state: State<'_, LocalSyncState>) -> Result<bool, Strin
     *hosting = true;
 
     let my_ip = local_ip().unwrap_or_else(|_| "0.0.0.0".to_string());
+
+    // Store my_ip for frontend display
+    *state.0.my_ip.lock().map_err(|e| e.to_string())? = Some(my_ip.clone());
 
     // UDP discovery socket
     let udp_addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), DISCOVERY_PORT);
@@ -387,6 +392,7 @@ fn local_sync_start_host(state: State<'_, LocalSyncState>) -> Result<bool, Strin
 fn local_sync_stop_host(state: State<'_, LocalSyncState>) -> Result<(), String> {
     *state.0.is_hosting.lock().map_err(|e| e.to_string())? = false;
     *state.0.udp.lock().map_err(|e| e.to_string())? = None;
+    *state.0.my_ip.lock().map_err(|e| e.to_string())? = None;
     Ok(())
 }
 
@@ -394,6 +400,12 @@ fn local_sync_stop_host(state: State<'_, LocalSyncState>) -> Result<(), String> 
 fn local_sync_get_peers(state: State<'_, LocalSyncState>) -> Result<Vec<String>, String> {
     let peers = state.0.peers.lock().map_err(|e| e.to_string())?;
     Ok(peers.keys().cloned().collect())
+}
+
+#[tauri::command]
+fn local_sync_get_my_ip(state: State<'_, LocalSyncState>) -> Result<Option<String>, String> {
+    let my_ip = state.0.my_ip.lock().map_err(|e| e.to_string())?;
+    Ok(my_ip.clone())
 }
 
 fn local_ip() -> Result<String, std::io::Error> {
@@ -517,7 +529,8 @@ pub fn run() {
             set_tray_icon_rgba,
             local_sync_start_host,
             local_sync_stop_host,
-            local_sync_get_peers
+            local_sync_get_peers,
+            local_sync_get_my_ip
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

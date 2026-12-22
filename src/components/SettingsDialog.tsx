@@ -32,6 +32,7 @@ import {
   startLocalSyncHost,
   stopLocalSyncHost,
   getLocalSyncPeers,
+  getLocalSyncMyIp,
   localSyncExchange,
   localSyncResolve,
   syncWithRemoteHost,
@@ -79,6 +80,7 @@ export default function SettingsDialog({
   const [localSyncHosting, setLocalSyncHosting] = useState(false);
   const [localSyncDiscovering, setLocalSyncDiscovering] = useState(false);
   const [localSyncPeers, setLocalSyncPeers] = useState<string[]>([]);
+  const [localSyncMyIp, setLocalSyncMyIp] = useState<string | null>(null);
   const [localSyncConnectedHost, setLocalSyncConnectedHost] = useState<string | null>(null);
   const [localSyncSyncing, setLocalSyncSyncing] = useState(false);
   const [localSyncConflicts, setLocalSyncConflicts] = useState<SyncConflict[]>([]);
@@ -232,10 +234,13 @@ export default function SettingsDialog({
       setLocalSyncHosting(false);
       setLocalSyncDiscovering(false);
       setLocalSyncPeers([]);
+      setLocalSyncMyIp(null);
       setLocalSyncConnectedHost(null);
     } else {
       const ok = await startLocalSyncHost();
       if (ok) {
+        const myIp = await getLocalSyncMyIp();
+        setLocalSyncMyIp(myIp);
         setLocalSyncHosting(true);
         setLocalSyncDiscovering(true);
         const peers = await getLocalSyncPeers();
@@ -504,7 +509,7 @@ export default function SettingsDialog({
           {localSyncHosting && (
             <div>
               <p className='text-xs text-gray-500 dark:text-gray-400 mb-2'>
-                {t('sync.hosting_at', { ip: 'localhost:' + 40410 })}
+                {t('sync.hosting_at', { ip: localSyncMyIp ? `${localSyncMyIp}:${40410}` : 'localhost:' + 40410 })}
               </p>
             </div>
           )}

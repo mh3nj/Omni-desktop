@@ -50,6 +50,17 @@ export async function getLocalSyncPeers(): Promise<string[]> {
   }
 }
 
+/** Get this desktop's own LAN IP (for display when hosting). */
+export async function getLocalSyncMyIp(): Promise<string | null> {
+  try {
+    const ip: string | null = await invoke('local_sync_get_my_ip');
+    return ip;
+  } catch (e) {
+    console.error('getLocalSyncMyIp error:', e);
+    return null;
+  }
+}
+
 /** Sync with a remote host (Flutter or another desktop) via HTTP POST. */
 export async function syncWithRemoteHost(hostIp: string, localBundle: any): Promise<SyncResult> {
   const url = `http://${hostIp}:${HTTP_PORT}/sync`;
