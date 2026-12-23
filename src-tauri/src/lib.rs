@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -293,15 +294,19 @@ fn set_tray_icon_rgba(
 
 /// Discovery port for local sync.
 const DISCOVERY_PORT: u16 = 40411;
+/// HTTP sync port for mobile/desktop data exchange.
+const HTTP_PORT: u16 = 40410;
 const DISCOVER_MSG: &str = "OMNI_SYNC_DISCOVER";
 const HERE_MSG: &str = "OMNI_SYNC_HERE";
 
 /// Local-network sync discovery state (UDP only).
 struct LocalSyncHost {
     udp: Mutex<Option<UdpSocket>>,
+    tcp_listener: Mutex<Option<TcpListener>>,
     peers: Mutex<HashMap<String, chrono::DateTime<chrono::Local>>>,
     is_hosting: Mutex<bool>,
     my_ip: Mutex<Option<String>>,
+    data_lock: Mutex<()>,
 }
 
 struct LocalSyncState(Arc<LocalSyncHost>);
@@ -310,9 +315,11 @@ impl LocalSyncHost {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             udp: Mutex::new(None),
+            tcp_listener: Mutex::new(None),
             peers: Mutex::new(HashMap::new()),
             is_hosting: Mutex::new(false),
             my_ip: Mutex::new(None),
+            data_lock: Mutex::new(()),
         })
     }
 }
@@ -385,6 +392,22 @@ fn local_sync_start_host(state: State<'_, LocalSyncState>) -> Result<bool, Strin
         drop(my_ip_bcast);
     });
 
+    // HTTP sync server on port 40410
+    let http_addr = format!("0.0.0.0:{}", HTTP_PORT);
+    match TcpListener::bind(&http_addr) {
+        Ok(listener) => {
+            let _ = listener.set_nonblocking(true);
+            *state.0.tcp_listener.lock().map_err(|e| e.to_string())? = Some(listener);
+            let state_http = state.0.clone();
+            thread::spawn(move || {
+                http_server_loop(state_http, HTTP_PORT);
+            });
+        }
+        Err(e) => {
+            eprintln!("HTTP server bind failed on {}: {}", http_addr, e);
+        }
+    }
+
     Ok(true)
 }
 
@@ -393,6 +416,9 @@ fn local_sync_stop_host(state: State<'_, LocalSyncState>) -> Result<(), String> 
     *state.0.is_hosting.lock().map_err(|e| e.to_string())? = false;
     *state.0.udp.lock().map_err(|e| e.to_string())? = None;
     *state.0.my_ip.lock().map_err(|e| e.to_string())? = None;
+    if let Some(listener) = state.0.tcp_listener.lock().map_err(|e| e.to_string())?.take() {
+        drop(listener);
+    }
     Ok(())
 }
 
@@ -413,6 +439,135 @@ fn local_ip() -> Result<String, std::io::Error> {
     sock.connect("8.8.8.8:80")?;
     let local = sock.local_addr()?;
     Ok(local.ip().to_string())
+}
+
+/// Internal: load omni_data.json as a serde_json::Value (no Tauri wrapper).
+fn load_data_internal() -> serde_json::Value {
+    let file_path = get_data_dir().join("omni_data.json");
+    if file_path.exists() {
+        fs::read_to_string(&file_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(serde_json::Value::Object(Default::default()))
+    } else {
+        serde_json::Value::Object(Default::default())
+    }
+}
+
+/// Internal: save merged data back to omni_data.json.
+fn save_data_internal(data: &serde_json::Value) -> Result<(), String> {
+    let data_dir = get_data_dir();
+    let file_path = data_dir.join("omni_data.json");
+    let json_str = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+    fs::write(&file_path, json_str).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// HTTP server loop for local sync. Handles GET /peers and POST /sync.
+/// Runs on a background thread; exits when is_hosting becomes false.
+fn http_server_loop(state: Arc<LocalSyncHost>, port: u16) {
+    let listener = match TcpListener::bind(format!("0.0.0.0:{}", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("HTTP server bind failed on port {}: {}", port, e);
+            return;
+        }
+    };
+    let _ = listener.set_nonblocking(true);
+
+    while *state.is_hosting.lock().unwrap() {
+        match listener.accept() {
+            Ok((mut stream, _addr)) => {
+                let state_clone = state.clone();
+                thread::spawn(move || {
+                    let mut buffer = [0u8; 16384];
+                    let size = match stream.read(&mut buffer) {
+                        Ok(s) if s > 0 => s,
+                        _ => return,
+                    };
+                    let request = String::from_utf8_lossy(&buffer[..size]);
+
+                    // Parse first line: METHOD PATH HTTP/1.1
+                    let method_path = request.lines().next().unwrap_or("");
+                    let parts: Vec<&str> = method_path.split_whitespace().collect();
+                    let method = parts.get(0).copied().unwrap_or("");
+                    let path = parts.get(1).copied().unwrap_or("/");
+
+                    // Find body after \r\n\r\n
+                    let body_start = request.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+                    let body = &request[body_start..];
+
+                    let (status, content_type, body_str) = match (method, path) {
+                        ("GET", "/peers") => {
+                            let peers = state_clone.peers.lock().unwrap();
+                            let peer_list: Vec<String> = peers.keys().cloned().collect();
+                            let body = serde_json::to_string(&serde_json::json!({"peers": peer_list})).unwrap();
+                            ("200 OK", "application/json", body)
+                        }
+                        ("POST", "/sync") => {
+                            // Parse mobile's bundle, extract payload, merge with local data
+                            match serde_json::from_str::<serde_json::Value>(body) {
+                                Ok(bundle) => {
+                                    let mobile_payload = bundle
+                                        .get("payload")
+                                        .and_then(|v| v.as_object())
+                                        .cloned()
+                                        .unwrap_or_default();
+
+                                    let _lock = state_clone.data_lock.lock().unwrap();
+                                    let mut local_map = load_data_internal();
+
+                                    // Merge mobile payload into local (mobile wins for conflicts)
+                                    if let serde_json::Value::Object(ref mut map) = local_map {
+                                        for (k, v) in mobile_payload {
+                                            // Mobile values are JSON-encoded strings; parse them
+                                            let parsed = if let Some(s) = v.as_str() {
+                                                serde_json::from_str(s)
+                                                    .ok()
+                                                    .unwrap_or(serde_json::Value::String(s.to_string()))
+                                            } else {
+                                                v.clone()
+                                            };
+                                            map.insert(k, parsed);
+                                        }
+                                    }
+
+                                    let _ = save_data_internal(&local_map);
+
+                                    let body = serde_json::to_string(&serde_json::json!({
+                                        "format": "omni-vault",
+                                        "version": 1,
+                                        "merged": true,
+                                        "payload": local_map,
+                                        "merged_at": chrono::Local::now().to_rfc3339(),
+                                    })).unwrap();
+                                    ("200 OK", "application/json", body)
+                                }
+                                Err(_) => ("400 Bad Request", "text/plain", "Invalid JSON".to_string()),
+                            }
+                        }
+                        _ => ("404 Not Found", "text/plain", "Not Found".to_string()),
+                    };
+
+                    let response = format!(
+                        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        status,
+                        content_type,
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => {
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
 }
 
 pub fn run() {
