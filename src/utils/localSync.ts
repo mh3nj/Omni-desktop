@@ -1,36 +1,52 @@
 import { invoke } from '@tauri-apps/api/core';
+import i18n from '../i18n';
+import {
+  applySyncMerge,
+  previewSyncMerge,
+} from './syncEngine';
+import { getAllLocalDataMap } from './omniStore';
 
 const HTTP_PORT = 40410;
+const SYNC_TIMEOUT_MS = 25000;
 
-export interface SyncPeer {
-  ip: string;
+export interface LocalSyncSummary {
+  keys: number;
+  added: number;
+  updated: number;
+  conflicts: number;
 }
 
-export interface SyncConflict {
-  key: string;
-  local_value: any;
-  remote_value: any;
-  local_timestamp?: number;
-  remote_timestamp?: number;
+type CodedError = Error & { code: string };
+
+function lanError(code: string, params?: Record<string, unknown>): CodedError {
+  const key = `sync.error_${code}`;
+  let message = String(i18n.t(key as any, params as any));
+  if (message === key) message = String(i18n.t('sync.error_host_error' as any));
+  const err = new Error(message) as CodedError;
+  err.code = code;
+  return err;
 }
 
-export interface SyncResult {
-  conflicts: SyncConflict[];
-  merged: any;
+function errorFromResponse(body: string, status: number): CodedError {
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed && typeof parsed.error === 'string') {
+      return lanError(parsed.error);
+    }
+  } catch {}
+  return lanError('http_status', { status });
 }
 
-/** Start desktop as a local sync discovery node (UDP broadcast + listen). */
+/** Start desktop sync host: HTTP server on port 40410. */
 export async function startLocalSyncHost(): Promise<boolean> {
   try {
-    const ok: boolean = await invoke('local_sync_start_host');
-    return ok;
+    return await invoke<boolean>('local_sync_start_host');
   } catch (e) {
     console.error('startLocalSyncHost error:', e);
     return false;
   }
 }
 
-/** Stop desktop local sync discovery. */
 export async function stopLocalSyncHost(): Promise<void> {
   try {
     await invoke('local_sync_stop_host');
@@ -39,45 +55,132 @@ export async function stopLocalSyncHost(): Promise<void> {
   }
 }
 
-/** Get discovered peers from UDP discovery. */
-export async function getLocalSyncPeers(): Promise<string[]> {
-  try {
-    const peers: string[] = await invoke('local_sync_get_peers');
-    return peers;
-  } catch (e) {
-    console.error('getLocalSyncPeers error:', e);
-    return [];
-  }
-}
-
-/** Get this desktop's own LAN IP (for display when hosting). */
 export async function getLocalSyncMyIp(): Promise<string | null> {
   try {
-    const ip: string | null = await invoke('local_sync_get_my_ip');
-    return ip;
+    return await invoke<string | null>('local_sync_get_my_ip');
   } catch (e) {
     console.error('getLocalSyncMyIp error:', e);
     return null;
   }
 }
 
-/** Sync with a remote host (Flutter or another desktop) via HTTP POST. */
-export async function syncWithRemoteHost(hostIp: string, localBundle: any): Promise<SyncResult> {
-  const url = `http://${hostIp}:${HTTP_PORT}/sync`;
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(localBundle),
-  });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  return (await resp.json()) as SyncResult;
+export function normalizeHost(input: string): string {
+  let value = input.trim();
+  if (!value) throw lanError('enter_host');
+  if (value.includes('://')) value = value.slice(value.indexOf('://') + 3);
+  value = value.split('/')[0].trim();
+  if (!value) throw lanError('enter_host');
+  if (!/^[0-9a-zA-Z.\-]+(:\d+)?$/.test(value)) throw lanError('invalid_host');
+  if (!value.includes(':')) value = `${value}:${HTTP_PORT}`;
+  const [host, portText] = value.split(':');
+  const port = Number(portText);
+  if (!host || !Number.isFinite(port) || port <= 0 || port > 65535) throw lanError('invalid_host');
+  return `${host}:${port}`;
 }
 
-/** Get peers from a remote host. */
-export async function getRemotePeers(hostIp: string): Promise<string[]> {
-  const url = `http://${hostIp}:${HTTP_PORT}/peers`;
-  const resp = await fetch(url);
-  if (!resp.ok) return [];
-  const data = await resp.json();
-  return data.peers || [];
+function extractPayload(bundle: unknown): Record<string, unknown> {
+  if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) {
+    throw lanError('invalid_bundle');
+  }
+  const data = bundle as Record<string, unknown>;
+  if (data.encrypted === true) throw lanError('encrypted_not_supported');
+  const merged = data.merged && typeof data.merged === 'object' && !Array.isArray(data.merged)
+    ? (data.merged as Record<string, unknown>)
+    : null;
+  let payload: unknown = data.payload ?? merged?.payload ?? merged ?? data.data;
+  if (typeof payload === 'string') {
+    try {
+      payload = JSON.parse(payload);
+    } catch {
+      throw lanError('invalid_bundle');
+    }
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw lanError('invalid_bundle');
+  }
+  return payload as Record<string, unknown>;
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw lanError('host_timeout');
+    throw lanError('host_unreachable');
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/** Full two-way sync with a desktop or mobile host on the local network. */
+export async function syncWithLanHost(hostInput: string): Promise<LocalSyncSummary> {
+  const host = normalizeHost(hostInput);
+  const localMap = getAllLocalDataMap();
+  const bundle = {
+    format: 'omni-vault',
+    version: 1,
+    deviceId: 'omni_desktop',
+    deviceLabel: 'Omni Desktop',
+    exportedAt: new Date().toISOString(),
+    encrypted: false,
+    checksum: 'lan',
+    payload: JSON.stringify(localMap),
+  };
+  const response = await fetchWithTimeout(
+    `http://${host}/sync`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bundle),
+    },
+    SYNC_TIMEOUT_MS
+  );
+  const text = await response.text();
+  if (!response.ok) throw errorFromResponse(text, response.status);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw lanError('invalid_bundle');
+  }
+  const remoteMap = extractPayload(parsed);
+  if (Object.keys(remoteMap).length === 0 && Object.keys(localMap).length > 0) {
+    throw lanError('empty_payload');
+  }
+  const preview = previewSyncMerge(localMap, remoteMap);
+  applySyncMerge(preview.merged);
+  return {
+    keys: Object.keys(preview.merged).length,
+    added: preview.summary.totalAdded,
+    updated: preview.summary.totalUpdated,
+    conflicts: preview.summary.totalConflicts,
+  };
+}
+
+/**
+ * Called from App.tsx when the Rust host receives a POST /sync request.
+ * Merges the remote data with desktop localStorage and sends the answer back.
+ * Any failure sends an explicit error code so the client never reports success.
+ */
+export async function handleLocalSyncRequest(requestId: string, incomingBundle: unknown): Promise<void> {
+  try {
+    const localMap = getAllLocalDataMap();
+    const remoteMap = extractPayload(incomingBundle);
+    if (Object.keys(remoteMap).length === 0 && Object.keys(localMap).length > 0) {
+      throw lanError('invalid_bundle');
+    }
+    const preview = previewSyncMerge(localMap, remoteMap);
+    applySyncMerge(preview.merged);
+    await invoke('local_sync_respond', { requestId, payload: JSON.stringify(preview.merged) });
+  } catch (e) {
+    const code = (e as Partial<CodedError>)?.code;
+    const errorCode = typeof code === 'string' && /^[a-z_]+$/.test(code) ? code : 'merge_failed';
+    try {
+      await invoke('local_sync_respond', { requestId, payload: '', error: errorCode });
+    } catch (err) {
+      console.error('local_sync_respond error:', err);
+    }
+  }
 }

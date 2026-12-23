@@ -234,6 +234,32 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Desktop sync host: answer incoming LAN sync requests with localStorage data.
+  useEffect(() => {
+    if (!isTauriEnvironment()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen('omni-local-sync-request', (event: any) => {
+          const payload = event.payload as { id?: string; bundle?: unknown } | null;
+          if (!payload?.id) return;
+          import('./utils/localSync')
+            .then(({ handleLocalSyncRequest }) => handleLocalSyncRequest(payload.id!, payload.bundle))
+            .catch((err) => console.error('Local sync request handler failed:', err));
+        })
+      )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   useEffect(() => {
     setOrganStatuses(computeAllOrganStatuses(t));
   }, [i18n.language, t]);
