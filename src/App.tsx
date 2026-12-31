@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import ActivityTracker from './components/ActivityTracker';
+import AIChatPage from './components/ai/AIChatPage';
 import AnimatedBackground from './components/AnimatedBackground';
 import BladderTracker from './components/BladderTracker';
 import BodyMap from './components/bodymap/BodyMap';
@@ -22,6 +23,7 @@ import LiverTracker from './components/LiverTracker';
 import LungsTracker from './components/LungsTracker';
 import MedicalTools from './components/MedicalTools';
 import NailsTracker from './components/NailsTracker';
+import NotesTasks from './components/NotesTasks';
 import ReproductiveTracker from './components/ReproductiveTracker';
 import SettingsDialog from './components/SettingsDialog';
 import SkinTracker from './components/SkinTracker';
@@ -37,6 +39,7 @@ import { getSettings, saveSettings } from './utils/dataManager';
 import { ThemeStudio } from './components/ThemeStudio';
 import { getActiveTheme, applyThemeToDOM, OMNI_THEME_EVENT } from './theme/themeEngine';
 import { QuickLogHUD } from './components/QuickLogHUD';
+import CommandPalette from './components/CommandPalette';
 import { SynergyDashboard } from './components/SynergyDashboard';
 import { computeSynergyReport } from './utils/synergyEngine';
 import { isTauriEnvironment } from './utils/desktopStorage';
@@ -52,7 +55,7 @@ type OrganStatus = {
   lastValue: string | React.ReactNode;
 };
 
-type View = 'home' | 'body' | 'synergy' | 'lifestyle' | 'medical' | 'extra' | 'dev';
+type View = 'home' | 'ai' | 'body' | 'notes' | 'synergy' | 'lifestyle' | 'medical' | 'extra' | 'dev';
 
 // ============================================================
 // CONSTANTS
@@ -82,9 +85,11 @@ const organs = [
   { id: 'nails', iconClass: 'fas fa-hand-peace', defaultIcon: 'fa-hand-peace' },
 ];
 
-const NAV_ITEMS: { id: View; icon: string }[] = [
+const NAV_ITEMS: { id: View; icon: string; labelKey?: string }[] = [
   { id: 'home', icon: 'fa-house' },
+  { id: 'ai', icon: 'fa-robot', labelKey: 'smart_tools.ai_assistant' },
   { id: 'body', icon: 'fa-person' },
+  { id: 'notes', icon: 'fa-list-check', labelKey: 'nav.notes_tasks' },
   { id: 'synergy', icon: 'fa-network-wired' },
   { id: 'lifestyle', icon: 'fa-leaf' },
   { id: 'medical', icon: 'fa-stethoscope' },
@@ -177,6 +182,7 @@ function AppContent() {
   const [showSettings, setShowSettings] = useState(false);
   const [showThemeStudio, setShowThemeStudio] = useState(false);
   const [showQuickLog, setShowQuickLog] = useState(false);
+  const [showPalette, setShowPalette] = useState(false);
   const [organStatuses, setOrganStatuses] = useState<Record<string, OrganStatus>>(() =>
     computeAllOrganStatuses(t)
   );
@@ -205,8 +211,14 @@ function AppContent() {
       setOrganStatuses(computeAllOrganStatuses(t));
     });
 
-    // Global desktop hotkey listener (Ctrl+Shift+O / Cmd+Shift+O)
+    // Global hotkeys: Ctrl/Cmd+K opens the command palette.
+    // Ctrl+Shift+O / Cmd+Shift+O toggles the quick log.
     const handleGlobalHotkey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+        e.preventDefault();
+        setShowPalette((prev) => !prev);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'O' || e.key === 'o')) {
         e.preventDefault();
         setShowQuickLog((prev) => !prev);
@@ -214,13 +226,16 @@ function AppContent() {
     };
     window.addEventListener('keydown', handleGlobalHotkey);
 
-    // Tauri OS-level global shortcut listener
+    // Tauri OS-level global shortcut listeners
     let unlistenTauri: (() => void) | null = null;
+    let unlistenPaletteTauri: (() => void) | null = null;
     if (isTauriEnvironment()) {
       import('@tauri-apps/api/event')
-        .then(({ listen }) => listen('quick-log-toggle', () => setShowQuickLog((prev) => !prev)))
-        .then((fn) => {
-          unlistenTauri = fn;
+        .then(async ({ listen }) => {
+          unlistenTauri = await listen('quick-log-toggle', () => setShowQuickLog((prev) => !prev));
+          unlistenPaletteTauri = await listen('command-palette-toggle', () =>
+            setShowPalette((prev) => !prev)
+          );
         })
         .catch(() => {});
     }
@@ -230,6 +245,7 @@ function AppContent() {
       window.removeEventListener('keydown', handleGlobalHotkey);
       unsubData();
       if (unlistenTauri) unlistenTauri();
+      if (unlistenPaletteTauri) unlistenPaletteTauri();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -247,6 +263,45 @@ function AppContent() {
           import('./utils/localSync')
             .then(({ handleLocalSyncRequest }) => handleLocalSyncRequest(payload.id!, payload.bundle))
             .catch((err) => console.error('Local sync request handler failed:', err));
+        })
+      )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Desktop MCP bridge: answer AI tool calls from the local Rust MCP server.
+  useEffect(() => {
+    if (!isTauriEnvironment()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen('omni-mcp-request', async (event: any) => {
+          const payload = event.payload as { id?: string; body?: string } | null;
+          if (!payload?.id) return;
+          let responseText = '';
+          try {
+            const request = JSON.parse(payload.body || '{}');
+            const { handleOmniMcpRequest } = await import('./utils/omniMcp');
+            const response = await handleOmniMcpRequest(request);
+            responseText = response ? JSON.stringify(response) : '';
+          } catch (err) {
+            console.error('MCP request handler failed:', err);
+            responseText = JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+          }
+          try {
+            const { invoke } = await import('@tauri-apps/api/core');
+            await invoke('mcp_respond', { requestId: payload.id, payload: responseText });
+          } catch (err) {
+            console.error('mcp_respond error:', err);
+          }
         })
       )
       .then((fn) => {
@@ -405,14 +460,25 @@ function AppContent() {
                   className={`omni-nav-pill ${view === item.id ? 'active' : ''}`}
                 >
                   <i className={`fas ${item.icon}`} style={{ fontSize: 11 }} />
-                  {t(`nav.${item.id}`)}
+                  {t(item.labelKey ?? `nav.${item.id}`)}
                 </button>
               ))}
             </nav>
 
             <div className="flex items-center gap-1 sm:gap-2 shrink-0">
               <LanguageSwitcher onLanguageChange={handleLanguageChange} />
-              
+
+              {/* Command Palette Button */}
+              <button
+                onClick={() => setShowPalette(true)}
+                className="w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-transform hover:scale-105 shadow-sm bg-[var(--surface-hover)] border border-[var(--border-light)]"
+                style={{ color: 'var(--text-secondary)' }}
+                aria-label={t('palette.title')}
+                title={`${t('palette.title')} (Ctrl+K)`}
+              >
+                <i className="fas fa-terminal text-xs sm:text-sm" />
+              </button>
+
               {/* Quick Log HUD Button */}
               <button
                 onClick={() => setShowQuickLog(true)}
@@ -475,7 +541,7 @@ function AppContent() {
         </header>
 
         {/* MAIN */}
-        <main className="max-w-6xl mx-auto px-3 sm:px-5 py-5 sm:py-8 pb-24 md:pb-12">
+        <main className={view === 'ai' ? 'w-full p-0 h-[calc(100dvh-53px)] sm:h-[calc(100dvh-61px)] pb-16 md:pb-0 overflow-hidden' : 'max-w-6xl mx-auto px-3 sm:px-5 py-5 sm:py-8 pb-24 md:pb-12'}>
           <AnimatePresence mode="wait">
             {selectedOrgan ? (
               <motion.div key={`tracker-${selectedOrgan}`} initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
@@ -491,6 +557,14 @@ function AppContent() {
                   onOpenSettings={() => setShowSettings(true)}
                   onOpenQuickLog={() => setShowQuickLog(true)}
                 />
+              </motion.div>
+            ) : view === 'ai' ? (
+              <motion.div key="ai" className="h-full w-full" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
+                <AIChatPage />
+              </motion.div>
+            ) : view === 'notes' ? (
+              <motion.div key="notes" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
+                <NotesTasks />
               </motion.div>
             ) : view === 'body' ? (
               <motion.div key="body" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
@@ -524,9 +598,11 @@ function AppContent() {
         </main>
 
         {/* FOOTER (desktop only — mobile uses the tab bar) */}
-        <footer className="hidden md:block mt-10 py-6 text-center text-xs border-t" style={{ color: 'var(--text-muted)', borderColor: 'var(--border-light)' }}>
-          <p><i className="fas fa-chart-line mr-1" /> {t('app.name')} – {t('app.tagline')}</p>
-        </footer>
+        {view !== 'ai' && (
+          <footer className="hidden md:block mt-10 py-6 text-center text-xs border-t" style={{ color: 'var(--text-muted)', borderColor: 'var(--border-light)' }}>
+            <p><i className="fas fa-chart-line mr-1" /> {t('app.name')} – {t('app.tagline')}</p>
+          </footer>
+        )}
 
         {/* MOBILE BOTTOM TAB BAR */}
         <nav className="omni-tabbar md:hidden">
@@ -538,7 +614,7 @@ function AppContent() {
             >
               <span className="dot" />
               <i className={`fas ${item.icon}`} style={{ fontSize: 17 }} />
-              {t(`nav.${item.id}`)}
+              {t(item.labelKey ?? `nav.${item.id}`)}
             </button>
           ))}
         </nav>
@@ -564,6 +640,15 @@ function AppContent() {
         <QuickLogHUD
           isOpen={showQuickLog}
           onClose={() => setShowQuickLog(false)}
+        />
+
+        <CommandPalette
+          isOpen={showPalette}
+          onClose={() => setShowPalette(false)}
+          onNavigate={(next) => navigateTo(next)}
+          onOpenSettings={() => setShowSettings(true)}
+          onOpenThemeStudio={() => setShowThemeStudio(true)}
+          onOpenQuickLog={() => setShowQuickLog(true)}
         />
       </div>
 

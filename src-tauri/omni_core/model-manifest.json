@@ -1,0 +1,28 @@
+{
+  "model": "qwen3.5_2b_litertlm",
+  "runtime": "LiteRT-LM",
+  "source": "https://huggingface.co/paulsp94/Qwen3.5-2B-LiteRT-LM",
+  "shipInBinary": false,
+  "files": [
+    {
+      "name": "qwen35_2b_q4.litertlm",
+      "url": "https://huggingface.co/paulsp94/Qwen3.5-2B-LiteRT-LM/resolve/main/qwen35_2b_q4.litertlm",
+      "size": 1069429648,
+      "sha256": "dae2948424603e26aa74c961f5494598d004b7af703ee954ec92c4e925bf1190",
+      "required": true
+    },
+    {
+      "name": "tokenizer.json",
+      "url": "https://huggingface.co/paulsp94/Qwen3.5-2B-LiteRT-LM/resolve/main/tokenizer.json",
+      "size": 12807982,
+      "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+      "required": true
+    }
+  ],
+  "excluded": [
+    {
+      "name": "qwen35_2b.litertlm",
+      "reason": "1.9 GB variant: never download or bundle"
+    }
+  ]
+}

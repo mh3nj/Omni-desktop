@@ -15,6 +15,7 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppConfig {
     pub close_to_tray: bool,
@@ -40,6 +41,21 @@ pub struct BackupInfo {
 }
 
 struct ConfigState(Mutex<AppConfig>);
+
+/// Shared Omni core database (SQLite, WAL). Notes, tasks, links, templates,
+/// log entries, AI consent and sync cursors live here.
+struct CoreState(Mutex<omni_core::Db>);
+
+#[tauri::command]
+fn omni_core_call(
+    state: State<'_, CoreState>,
+    method: String,
+    args: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let mut db = state.0.lock().map_err(|e| e.to_string())?;
+    let payload = args.unwrap_or_else(|| serde_json::json!({}));
+    omni_core::api::dispatch(&mut db, &method, &payload)
+}
 
 fn get_data_dir() -> PathBuf {
     let mut dir = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -400,7 +416,7 @@ fn local_ip() -> Result<String, std::io::Error> {
     Ok(local.ip().to_string())
 }
 
-const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\n";
+const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Omni-Token, Mcp-Session-Id, MCP-Protocol-Version\r\nAccess-Control-Allow-Private-Network: true\r\n";
 
 fn write_http_response(stream: &mut std::net::TcpStream, status: &str, content_type: &str, body: &str) {
     let headers = format!(
@@ -440,6 +456,9 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn handle_http_connection(state: Arc<LocalSyncHost>, mut stream: std::net::TcpStream) {
+    // Accepted sockets inherit the non-blocking flag from the listener on Windows.
+    // Force blocking mode so split header/body writes (Dart HttpClient) are read fully.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
 
@@ -488,6 +507,7 @@ fn handle_http_connection(state: Arc<LocalSyncHost>, mut stream: std::net::TcpSt
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted || e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(_) => break,
         }
     }
@@ -584,6 +604,246 @@ fn handle_http_connection(state: Arc<LocalSyncHost>, mut stream: std::net::TcpSt
     write_http_response(&mut stream, "404 Not Found", "application/json", "{\"error\":\"host_error\"}");
 }
 
+
+// ── Local MCP server (JSON-RPC 2.0 over HTTP) ────────────────────────────────
+// Desktop data lives in the WebView, so POST /mcp is forwarded to the React app
+// by event and returns through mcp_respond. Binds to 127.0.0.1 only.
+
+const MCP_PORT: u16 = 8765;
+
+struct McpServer {
+    running: Mutex<bool>,
+    port: Mutex<u16>,
+    token: Mutex<String>,
+    responses: Mutex<HashMap<String, std::sync::mpsc::Sender<Result<String, String>>>>,
+    next_id: std::sync::atomic::AtomicU64,
+    app: Mutex<Option<AppHandle>>,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+struct McpState(Arc<McpServer>);
+
+impl McpServer {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            running: Mutex::new(false),
+            port: Mutex::new(MCP_PORT),
+            token: Mutex::new(String::new()),
+            responses: Mutex::new(HashMap::new()),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            app: Mutex::new(None),
+            thread: Mutex::new(None),
+        })
+    }
+}
+
+fn start_mcp_internal(state: &Arc<McpServer>, app: AppHandle, port: u16, token: String) -> Result<bool, String> {
+    if port < 1024 {
+        return Err("MCP port must be between 1024 and 65535".into());
+    }
+    {
+        let running = state.running.lock().map_err(|e| e.to_string())?;
+        if *running {
+            return Ok(true);
+        }
+    }
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("Port {} is busy or blocked: {}", port, e))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    *state.port.lock().map_err(|e| e.to_string())? = port;
+    *state.token.lock().map_err(|e| e.to_string())? = token.trim().to_string();
+    *state.app.lock().map_err(|e| e.to_string())? = Some(app);
+    *state.running.lock().map_err(|e| e.to_string())? = true;
+    let state_clone = state.clone();
+    let handle = thread::spawn(move || mcp_server_loop(state_clone, listener));
+    *state.thread.lock().map_err(|e| e.to_string())? = Some(handle);
+    Ok(true)
+}
+
+#[tauri::command]
+fn mcp_start(app: AppHandle, state: State<'_, McpState>, port: Option<u16>, token: Option<String>) -> Result<bool, String> {
+    start_mcp_internal(&state.0, app, port.unwrap_or(MCP_PORT), token.unwrap_or_default())
+}
+
+#[tauri::command]
+fn mcp_stop(state: State<'_, McpState>) -> Result<(), String> {
+    *state.0.running.lock().map_err(|e| e.to_string())? = false;
+    let handle = state.0.thread.lock().map_err(|e| e.to_string())?.take();
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+    *state.0.app.lock().map_err(|e| e.to_string())? = None;
+    state.0.responses.lock().map_err(|e| e.to_string())?.clear();
+    Ok(())
+}
+
+#[tauri::command]
+fn mcp_status(state: State<'_, McpState>) -> Result<serde_json::Value, String> {
+    let running = *state.0.running.lock().map_err(|e| e.to_string())?;
+    let port = *state.0.port.lock().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "running": running,
+        "port": port,
+        "url": format!("http://127.0.0.1:{}/mcp", port),
+    }))
+}
+
+#[tauri::command]
+fn mcp_respond(state: State<'_, McpState>, request_id: String, payload: String) -> Result<(), String> {
+    let sender = state.0.responses.lock().map_err(|e| e.to_string())?.remove(&request_id);
+    if let Some(tx) = sender {
+        let _ = tx.send(Ok(payload));
+    }
+    Ok(())
+}
+
+fn mcp_server_loop(state: Arc<McpServer>, listener: TcpListener) {
+    while *state.running.lock().unwrap() {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                let state_clone = state.clone();
+                thread::spawn(move || handle_mcp_connection(state_clone, stream));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn header_value(header_text: &str, name: &str) -> Option<String> {
+    for line in header_text.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn handle_mcp_connection(state: Arc<McpServer>, mut stream: std::net::TcpStream) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(35)));
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Err(_) => return,
+        }
+        if buffer.len() > 64 * 1024 {
+            write_http_response(&mut stream, "431 Request Header Fields Too Large", "application/json", "{\"error\":\"headers_too_large\"}");
+            return;
+        }
+        if let Some(pos) = find_bytes(&buffer, b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+    }
+    let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let mut lines = header_text.lines();
+    let request_line = lines.next().unwrap_or("");
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    let method = parts.get(0).copied().unwrap_or("");
+    let path = parts.get(1).copied().unwrap_or("/");
+
+    let content_length = header_value(&header_text, "content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > 2 * 1024 * 1024 {
+        write_http_response(&mut stream, "413 Payload Too Large", "application/json", "{\"error\":\"request_too_large\"}");
+        return;
+    }
+    let body_start = header_end + 4;
+    let total_needed = body_start.saturating_add(content_length);
+    while buffer.len() < total_needed {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted || e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        }
+    }
+    let body_end = buffer.len().min(total_needed);
+    let body_bytes: &[u8] = if buffer.len() >= body_start { &buffer[body_start..body_end] } else { &[] };
+
+    if method == "OPTIONS" {
+        write_http_response(&mut stream, "204 No Content", "text/plain", "");
+        return;
+    }
+    if method == "GET" && (path == "/health" || path == "/") {
+        let port = *state.port.lock().unwrap();
+        let body = serde_json::json!({
+            "status": "ok",
+            "name": "omni",
+            "version": "3.1.0",
+            "mcp": format!("http://127.0.0.1:{}/mcp", port),
+        }).to_string();
+        write_http_response(&mut stream, "200 OK", "application/json", &body);
+        return;
+    }
+    if method == "POST" && (path == "/mcp" || path == "/") {
+        let token = state.token.lock().map(|t| t.clone()).unwrap_or_default();
+        if !token.is_empty() {
+            let header_token = header_value(&header_text, "x-omni-token").unwrap_or_default();
+            let auth = header_value(&header_text, "authorization").unwrap_or_default();
+            if header_token != token && auth != format!("Bearer {}", token) {
+                write_http_response(&mut stream, "401 Unauthorized", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"Unauthorized: send X-Omni-Token or Authorization: Bearer <token>\"}}");
+                return;
+            }
+        }
+        let body_text = String::from_utf8_lossy(body_bytes).to_string();
+        if serde_json::from_str::<serde_json::Value>(&body_text).is_err() {
+            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");
+            return;
+        }
+        let id = state.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst).to_string();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        state.responses.lock().unwrap().insert(id.clone(), tx);
+        let app = state.app.lock().unwrap().clone();
+        let emitted = match app {
+            Some(app_handle) => app_handle
+                .emit("omni-mcp-request", serde_json::json!({ "id": id, "body": body_text }))
+                .is_ok(),
+            None => false,
+        };
+        if !emitted {
+            state.responses.lock().unwrap().remove(&id);
+            write_http_response(&mut stream, "503 Service Unavailable", "application/json", "{\"error\":\"bridge_not_ready\"}");
+            return;
+        }
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(30));
+        state.responses.lock().unwrap().remove(&id);
+        match answer {
+            Ok(Ok(payload_text)) => {
+                if payload_text.trim().is_empty() {
+                    write_http_response(&mut stream, "202 Accepted", "application/json", "");
+                } else {
+                    write_http_response(&mut stream, "200 OK", "application/json", &payload_text);
+                }
+            }
+            Ok(Err(error_code)) => {
+                let body = serde_json::json!({ "error": error_code }).to_string();
+                write_http_response(&mut stream, "500 Internal Server Error", "application/json", &body);
+            }
+            Err(_) => {
+                write_http_response(&mut stream, "504 Gateway Timeout", "application/json", "{\"error\":\"mcp_timeout\"}");
+            }
+        }
+        return;
+    }
+    if method == "GET" && path == "/mcp" {
+        write_http_response(&mut stream, "405 Method Not Allowed", "application/json", "{\"error\":\"use_post_mcp\"}");
+        return;
+    }
+    write_http_response(&mut stream, "404 Not Found", "application/json", "{\"error\":\"not_found\"}");
+}
+
 pub fn run() {
     let initial_config = load_config_from_disk();
 
@@ -597,6 +857,13 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
+            // Initialize the shared omni_core SQLite database (versioned migrations).
+            let core_path = get_data_dir().join("omni_core.db");
+            let core_db = omni_core::Db::open_with_node(&core_path, "desktop")
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            app.manage(CoreState(Mutex::new(core_db)));
+            // The local MCP server is opt-in. It starts from the desktop settings panel.
+            app.manage(McpState(McpServer::new()));
             // Register OS-level global shortcut: Ctrl+Shift+O / Cmd+Shift+O
             let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyO);
             let app_handle = app.handle().clone();
@@ -609,6 +876,21 @@ pub fn run() {
                     let _ = app_handle.emit("quick-log-toggle", ());
                 }
             });
+            // Register OS-level global shortcut: Ctrl+Shift+K / Cmd+Shift+K for the command palette.
+            let palette_shortcut =
+                Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyK);
+            let palette_handle = app.handle().clone();
+            let _ = app
+                .global_shortcut()
+                .on_shortcut(palette_shortcut, move |_app, _sc, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        if let Some(win) = palette_handle.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = palette_handle.emit("command-palette-toggle", ());
+                    }
+                });
 
             // Build Tray Menu
             let quick_i = MenuItem::with_id(app, "quick", "Quick Log (Ctrl+Shift+O)", true, None::<&str>)?;
@@ -700,7 +982,12 @@ pub fn run() {
             local_sync_stop_host,
             local_sync_get_peers,
             local_sync_get_my_ip,
-            local_sync_respond
+            local_sync_respond,
+            mcp_start,
+            mcp_stop,
+            mcp_status,
+            mcp_respond,
+            omni_core_call,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

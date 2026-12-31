@@ -20,13 +20,14 @@ import { exportToPDF, exportToTXT } from '../utils/pdfExport';
 import type { AISettings, ProviderKey } from './ai/aiUtils';
 import { loadSettings as loadAISettings, saveSettings as saveAISettings } from './ai/aiUtils';
 import { testConnection } from './ai/aiUtils';
+import { exportToClinicalPDF } from '../utils/universalExporter';
 import {
-  exportToMarkdown,
-  exportToExcelCSV,
-  exportToWord,
-  exportToPlainText,
-  exportToClinicalPDF,
-} from '../utils/universalExporter';
+  exportToClinicalCsv,
+  exportToClinicalDocx,
+  exportToClinicalMarkdown,
+  exportToClinicalText,
+  exportToClinicalXlsx,
+} from '../utils/clinicalReport';
 import { SyncVaultCenter } from './SyncVaultCenter';
 import {
   startLocalSyncHost,
@@ -63,7 +64,16 @@ export default function SettingsDialog({
   const [selectedTrackers, setSelectedTrackers] = useState<string[]>(
     settings.selectedTrackersForExport,
   );
-  const [dateRange, setDateRange] = useState({ from: '', to: '' });
+  const [dateRange, setDateRange] = useState(() => {
+    try {
+      return {
+        from: localStorage.getItem('omni_report_from') || '',
+        to: localStorage.getItem('omni_report_to') || '',
+      };
+    } catch {
+      return { from: '', to: '' };
+    }
+  });
   const [cloudConfig, setCloudConfig] = useState(getCloudConfig());
   const [syncStatus, setSyncStatus] = useState('');
   const [userName, setUserName] = useState('');
@@ -71,6 +81,13 @@ export default function SettingsDialog({
   const [localTheme, setLocalTheme] = useState(currentTheme);
   const [localLanguage, setLocalLanguage] = useState(settings.language);
   const [aiSettings, setAISettings] = useState<AISettings>(() => loadAISettings());
+  const [aiFullAccess, setAiFullAccess] = useState(() => {
+    try {
+      return localStorage.getItem('omni_ai_full_access') !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [aiShowKey, setAiShowKey] = useState(false);
   const [aiTestStatus, setAiTestStatus] = useState<Record<string, string>>({});
   const [localSyncHosting, setLocalSyncHosting] = useState(false);
@@ -111,6 +128,60 @@ export default function SettingsDialog({
     return () => clearInterval(interval);
   }, [settings.autoSave, settings.backupInterval]);
 
+  const isDesktopApp = typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+  const [mcpStatus, setMcpStatus] = useState<{ running: boolean; port: number; url: string }>({
+    running: false,
+    port: 8765,
+    url: 'http://127.0.0.1:8765/mcp',
+  });
+  const [mcpPort, setMcpPort] = useState('8765');
+  const [mcpToken, setMcpToken] = useState('');
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [mcpError, setMcpError] = useState('');
+
+  useEffect(() => {
+    if (!isDesktopApp) return;
+    let cancelled = false;
+    import('@tauri-apps/api/core')
+      .then(({ invoke }) => invoke('mcp_status'))
+      .then((status: any) => {
+        if (cancelled || !status) return;
+        setMcpStatus(status);
+        if (status.port) setMcpPort(String(status.port));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isDesktopApp]);
+
+  const handleMcpToggle = async (start: boolean) => {
+    setMcpError('');
+    setMcpBusy(true);
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      if (start) {
+        const port = parseInt(mcpPort, 10);
+        if (!Number.isFinite(port) || port < 1024 || port > 65535) {
+          setMcpError(t('mcp.bad_port'));
+          return;
+        }
+        await invoke('mcp_start', { port, token: mcpToken.trim() });
+      } else {
+        await invoke('mcp_stop');
+      }
+      const status: any = await invoke('mcp_status');
+      if (status) {
+        setMcpStatus(status);
+        if (status.port) setMcpPort(String(status.port));
+      }
+    } catch (err) {
+      setMcpError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
   const handleSaveSettings = () => {
     // Save settings to localStorage
     const newSettings = {
@@ -121,7 +192,14 @@ export default function SettingsDialog({
       selectedTrackersForExport: selectedTrackers,
     };
     saveSettings(newSettings);
+    try {
+      localStorage.setItem('omni_report_from', dateRange.from);
+      localStorage.setItem('omni_report_to', dateRange.to);
+    } catch {}
     saveAISettings(aiSettings);
+    try {
+      localStorage.setItem('omni_ai_full_access', aiFullAccess ? 'true' : 'false');
+    } catch {}
     
     // Save desktop behavior settings (close-to-tray, startup mode)
     saveDesktopSettings(desktopSettings);
@@ -170,19 +248,23 @@ export default function SettingsDialog({
   };
 
   const handleExportMD = () => {
-    exportToMarkdown(exportAllData(), exportOpts);
+    exportToClinicalMarkdown(exportAllData(), exportOpts);
   };
 
   const handleExportExcel = () => {
-    exportToExcelCSV(exportAllData(), exportOpts);
+    exportToClinicalCsv(exportAllData(), exportOpts);
   };
 
-  const handleExportWord = () => {
-    exportToWord(exportAllData(), exportOpts);
+  const handleExportGoogleDocs = () => {
+    void exportToClinicalDocx(exportAllData(), exportOpts);
+  };
+
+  const handleExportGoogleSheets = () => {
+    void exportToClinicalXlsx(exportAllData(), exportOpts);
   };
 
   const handleExportTXT = () => {
-    exportToPlainText(exportAllData(), exportOpts);
+    exportToClinicalText(exportAllData(), exportOpts);
   };
 
   const handleImport = (file: File) => {
@@ -539,16 +621,16 @@ export default function SettingsDialog({
               onChange={(e) => setAISettings({ ...aiSettings, defaultProvider: e.target.value as ProviderKey })}
               className='w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100'
             >
-              {(['openai','anthropic','google','deepseek','grok','lmstudio','ollama','custom'] as ProviderKey[]).map(p => (
+              {(['openai','anthropic','google','deepseek','grok','openrouter','groq','mistral','together','perplexity','lmstudio','ollama','atomicchat','vllm','llamacpp','custom'] as ProviderKey[]).map(p => (
                 <option key={p} value={p}>{t(`ai.providers.${p}`)}</option>
               ))}
             </select>
           </div>
 
-          {(['openai','anthropic','google','deepseek','grok','lmstudio','ollama','custom'] as ProviderKey[]).map(pid => {
+          {(['openai','anthropic','google','deepseek','grok','openrouter','groq','mistral','together','perplexity','lmstudio','ollama','atomicchat','vllm','llamacpp','custom'] as ProviderKey[]).map(pid => {
             const ps = aiSettings.providers[pid];
-            const needsKey = !['lmstudio','ollama'].includes(pid);
-            const needsUrl = ['lmstudio','ollama','custom'].includes(pid);
+            const needsKey = !['lmstudio','ollama','atomicchat','vllm','llamacpp'].includes(pid);
+            const needsUrl = ['lmstudio','ollama','atomicchat','vllm','llamacpp','custom'].includes(pid);
             return (
               <div key={pid} className='border-t border-gray-200 dark:border-gray-700 pt-3 mt-3'>
                 <div className='flex items-center gap-2 mb-2'>
@@ -678,6 +760,122 @@ export default function SettingsDialog({
           </div>
         </div>
 
+        {/* Desktop Model Manager */}
+
+        {/* AI Tools */}
+        <div className='mb-6'>
+          <label className='flex items-start gap-3 p-3 rounded-xl border border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/40 cursor-pointer'>
+            <input
+              type='checkbox'
+              checked={aiSettings.enableTools !== false}
+              onChange={(e) => setAISettings({ ...aiSettings, enableTools: e.target.checked })}
+              className='mt-0.5 w-4 h-4 rounded text-primary-500 focus:ring-2 focus:ring-primary-500 cursor-pointer'
+            />
+            <div>
+              <span className='block text-sm font-medium text-gray-800 dark:text-gray-200'>
+                {t('ai.settings.tools')}
+              </span>
+              <span className='block text-xs text-gray-500 dark:text-gray-400 mt-0.5'>
+                {t('ai.settings.tools_desc')}
+              </span>
+            </div>
+          </label>
+          <label className='flex items-start gap-3 p-3 mt-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/40 cursor-pointer'>
+            <input
+              type='checkbox'
+              checked={aiFullAccess}
+              onChange={(e) => setAiFullAccess(e.target.checked)}
+              className='mt-0.5 w-4 h-4 rounded text-primary-500 focus:ring-2 focus:ring-primary-500 cursor-pointer'
+            />
+            <div>
+              <span className='block text-sm font-medium text-gray-800 dark:text-gray-200'>
+                {t('ai.settings.full_access')}
+              </span>
+              <span className='block text-xs text-gray-500 dark:text-gray-400 mt-0.5'>
+                {t('ai.settings.full_access_desc')}
+              </span>
+            </div>
+          </label>
+        </div>
+
+        {/* MCP Server (desktop only) */}
+        {isDesktopApp && (
+          <div className='mb-6 border-t border-gray-200 dark:border-gray-800 pt-4'>
+            <div className='flex items-center justify-between mb-2'>
+              <h3 className='font-medium text-gray-800 dark:text-gray-200'>
+                <i className='fas fa-plug mr-2 text-primary-500'></i>
+                {t('mcp.title')}
+              </h3>
+              <span
+                className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
+                  mcpStatus.running
+                    ? 'text-green-600 dark:text-green-400 bg-green-100 dark:bg-green-900/30'
+                    : 'text-gray-500 dark:text-gray-400 bg-gray-100 dark:bg-gray-800'
+                }`}
+              >
+                {mcpStatus.running ? t('mcp.running') : t('mcp.stopped')}
+              </span>
+            </div>
+            <p className='text-xs text-gray-500 dark:text-gray-400 mb-3'>{t('mcp.desc')}</p>
+            <div className='grid grid-cols-2 gap-3 mb-3'>
+              <div>
+                <label className='block text-xs text-gray-500 dark:text-gray-400 mb-0.5'>{t('mcp.port')}</label>
+                <input
+                  type='number'
+                  min='1024'
+                  max='65535'
+                  value={mcpPort}
+                  disabled={mcpStatus.running || mcpBusy}
+                  onChange={(e) => setMcpPort(e.target.value)}
+                  className='w-full px-3 py-1.5 text-sm border border-gray-300 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 disabled:opacity-60'
+                />
+              </div>
+              <div>
+                <label className='block text-xs text-gray-500 dark:text-gray-400 mb-0.5'>{t('mcp.token')}</label>
+                <input
+                  type='text'
+                  value={mcpToken}
+                  disabled={mcpStatus.running || mcpBusy}
+                  onChange={(e) => setMcpToken(e.target.value)}
+                  placeholder={t('mcp.token_hint')}
+                  className='w-full px-3 py-1.5 text-sm border border-gray-300 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 disabled:opacity-60'
+                />
+              </div>
+            </div>
+            <div className='flex gap-2 mb-2'>
+              <button
+                onClick={() => handleMcpToggle(true)}
+                disabled={mcpStatus.running || mcpBusy}
+                className='px-3 py-1.5 text-xs rounded-lg bg-primary-600 text-white transition disabled:opacity-40'
+              >
+                <i className='fas fa-play mr-1'></i>{t('mcp.start')}
+              </button>
+              <button
+                onClick={() => handleMcpToggle(false)}
+                disabled={!mcpStatus.running || mcpBusy}
+                className='px-3 py-1.5 text-xs rounded-lg transition disabled:opacity-40'
+                style={{ background: 'var(--bg-tertiary)', color: 'var(--text-secondary)' }}
+              >
+                <i className='fas fa-stop mr-1'></i>{t('mcp.stop')}
+              </button>
+            </div>
+            {mcpStatus.running && (
+              <div
+                className='p-2 rounded-lg text-xs font-mono break-all mb-2'
+                style={{ background: 'var(--bg-tertiary)', color: 'var(--text-primary)' }}
+              >
+                {mcpStatus.url}
+              </div>
+            )}
+            {mcpError && (
+              <p className='text-xs text-red-600 dark:text-red-400 mb-2'>
+                {t('mcp.start_failed')}: {mcpError}
+              </p>
+            )}
+            <p className='text-xs text-gray-500 dark:text-gray-400'>{t('mcp.security_note')}</p>
+          </div>
+        )}
+
         {/* Auto Backup */}
         <div className='mb-6'>
           <label className='block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2'>
@@ -793,9 +991,14 @@ export default function SettingsDialog({
               <input
                 type='date'
                 value={dateRange.from}
-                onChange={(e) =>
-                  setDateRange({ ...dateRange, from: e.target.value })
-                }
+                onChange={(e) => {
+                  const next = { ...dateRange, from: e.target.value };
+                  setDateRange(next);
+                  try {
+                    localStorage.setItem('omni_report_from', next.from);
+                    localStorage.setItem('omni_report_to', next.to);
+                  } catch {}
+                }}
                 className='w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-primary-500'
               />
             </div>
@@ -806,9 +1009,14 @@ export default function SettingsDialog({
               <input
                 type='date'
                 value={dateRange.to}
-                onChange={(e) =>
-                  setDateRange({ ...dateRange, to: e.target.value })
-                }
+                onChange={(e) => {
+                  const next = { ...dateRange, to: e.target.value };
+                  setDateRange(next);
+                  try {
+                    localStorage.setItem('omni_report_from', next.from);
+                    localStorage.setItem('omni_report_to', next.to);
+                  } catch {}
+                }}
                 className='w-full px-3 py-2 text-sm border border-gray-300 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-primary-500'
               />
             </div>
@@ -863,6 +1071,20 @@ export default function SettingsDialog({
               <i className='fas fa-file-pdf text-sm'></i> {t('export_formats.pdf')}
             </button>
             <button
+              onClick={handleExportGoogleDocs}
+              type='button'
+              className='px-3.5 py-2.5 bg-blue-700/90 text-white rounded-xl hover:bg-blue-800 transition flex items-center justify-center gap-2 text-xs font-semibold shadow-sm'
+            >
+              <i className='fas fa-file-word text-sm'></i> {t('export_formats.docx')}
+            </button>
+            <button
+              onClick={handleExportGoogleSheets}
+              type='button'
+              className='px-3.5 py-2.5 bg-emerald-600/90 text-white rounded-xl hover:bg-emerald-700 transition flex items-center justify-center gap-2 text-xs font-semibold shadow-sm'
+            >
+              <i className='fas fa-table text-sm'></i> {t('export_formats.xlsx')}
+            </button>
+            <button
               onClick={handleExportMD}
               type='button'
               className='px-3.5 py-2.5 bg-purple-600/90 text-white rounded-xl hover:bg-purple-700 transition flex items-center justify-center gap-2 text-xs font-semibold shadow-sm'
@@ -870,25 +1092,18 @@ export default function SettingsDialog({
               <i className='fab fa-markdown text-sm'></i> {t('export_formats.md')}
             </button>
             <button
-              onClick={handleExportExcel}
-              type='button'
-              className='px-3.5 py-2.5 bg-emerald-600/90 text-white rounded-xl hover:bg-emerald-700 transition flex items-center justify-center gap-2 text-xs font-semibold shadow-sm'
-            >
-              <i className='fas fa-file-excel text-sm'></i> {t('export_formats.excel')}
-            </button>
-            <button
-              onClick={handleExportWord}
-              type='button'
-              className='px-3.5 py-2.5 bg-blue-700/90 text-white rounded-xl hover:bg-blue-800 transition flex items-center justify-center gap-2 text-xs font-semibold shadow-sm'
-            >
-              <i className='fas fa-file-word text-sm'></i> {t('export_formats.word')}
-            </button>
-            <button
               onClick={handleExportTXT}
               type='button'
               className='px-3.5 py-2.5 bg-gray-600 text-white rounded-xl hover:bg-gray-700 transition flex items-center justify-center gap-2 text-xs font-semibold shadow-sm'
             >
               <i className='fas fa-file-alt text-sm'></i> {t('export_formats.txt')}
+            </button>
+            <button
+              onClick={handleExportExcel}
+              type='button'
+              className='px-3.5 py-2.5 bg-teal-600/90 text-white rounded-xl hover:bg-teal-700 transition flex items-center justify-center gap-2 text-xs font-semibold shadow-sm'
+            >
+              <i className='fas fa-file-csv text-sm'></i> {t('export_formats.csv')}
             </button>
             <button
               onClick={handleExportJSON}
