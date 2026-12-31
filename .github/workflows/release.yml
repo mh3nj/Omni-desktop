@@ -52,8 +52,7 @@ jobs:
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
       - run: npm ci
-      - name: Generate macOS app icon
-        if: runner.os == 'macOS'
+      - name: Generate platform app icons
         run: cargo tauri icon src-tauri/icons/icon.png --output src-tauri/icons
       - name: Build installers
         run: cargo tauri build --bundles "${{ matrix.bundles }}"
