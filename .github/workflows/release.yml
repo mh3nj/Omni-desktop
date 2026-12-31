@@ -72,9 +72,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
-          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: release-assets/**/*
+          files: |
+            release-assets/windows-installers/msi/*.msi
+            release-assets/windows-installers/nsis/*.exe
+            release-assets/linux-installers/appimage/*.AppImage
+            release-assets/linux-installers/deb/*.deb
+            release-assets/linux-installers/rpm/*.rpm
+            release-assets/macos-installers/dmg/*.dmg
           fail_on_unmatched_files: true
