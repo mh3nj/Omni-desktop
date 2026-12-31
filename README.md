@@ -72,10 +72,13 @@ Copy `.env.example` to `.env.local` if you use an environment based AI key durin
 cargo tauri build
 ```
 
-The default bundle targets are MSI and NSIS. Output files are written under `src-tauri/target/release/bundle/`:
+Build outputs are written under `src-tauri/target/release/bundle/`. Supported installers vary by host:
 
-- `msi/Omni_3.1.0_x64_en-US.msi`
-- `nsis/Omni_3.1.0_x64-setup.exe`
+- Windows: MSI and NSIS
+- Linux: AppImage, DEB, and RPM
+- macOS: DMG
+
+Pushing a `v*` tag builds these installers on Windows, Linux, and macOS runners and attaches them to a GitHub release.
 
 ## Scripts
 
